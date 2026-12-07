@@ -20,8 +20,11 @@ var refKeyPattern = regexp.MustCompile(`^[a-zA-Z0-9_-]+$`)
 // (Service.GenerateManifest returns an empty response for it), and so must we:
 // such a source has no path of its own, and an empty path resolves to the
 // checkout root, which would render every manifest lying around the repository.
+//
+// An OCI source is never ref-only, as in the repo-server: its root is the
+// artifact rather than the checkout, so rendering it whole is what was meant.
 func isRefOnlySource(source *v1alpha1.ApplicationSource, hasMultipleSources bool) bool {
-	return hasMultipleSources && source.IsRef() && source.Path == "" && source.Chart == ""
+	return hasMultipleSources && source.IsRef() && source.Path == "" && source.Chart == "" && !source.IsOCI()
 }
 
 // refTargets maps each "$name" a value file may refer to onto the source that
@@ -100,6 +103,14 @@ func validateRefs(source *v1alpha1.ApplicationSource, targets map[string]*v1alph
 
 		if target.Chart != "" {
 			return fmt.Errorf("source referenced %q, which has a 'chart' field defined: Helm charts are not supported for 'ref' sources", refVar)
+		}
+
+		// Every ref source resolves to the local checkout, which an OCI artifact
+		// is not; reading its "files" from there would be reading the wrong ones.
+		// The repo-server checks ref sources out with its Git client, so it cannot
+		// follow one into an artifact either.
+		if strings.HasPrefix(target.Repo.Repo, "oci://") {
+			return fmt.Errorf("source referenced %q, which is an OCI artifact: 'ref' sources must be Git repositories", refVar)
 		}
 	}
 

@@ -73,6 +73,10 @@ type TemplateOptions struct {
 	// it Helm renders against its own built-in defaults, as if none of the CRDs
 	// a chart looks for existed.
 	HelmCapabilitiesFile string
+	// OCIPlainHTTP talks to OCI registries over plain HTTP rather than HTTPS, for
+	// a local registry such as the one kind or `docker run registry:2` provides.
+	// It is the local counterpart of a repository's insecureOCIForceHttp.
+	OCIPlainHTTP bool
 }
 
 // TemplateResult contains the results of the templating process
@@ -318,19 +322,20 @@ func renderApplication(ctx context.Context, app *v1alpha1.Application, opts Temp
 		return nil, err
 	}
 
-	requests, err := buildRequestsFromApplication(app, repoRoot, caps)
+	requests, cleanup, err := buildRequestsFromApplication(ctx, app, repoRoot, caps, opts.OCIPlainHTTP)
 	if err != nil {
 		return nil, err
 	}
+	defer cleanup()
 
 	var allManifests []string
 	var warnings []string
 
 	// Process each source
 	for sourceIndex, source := range requests {
-		q, appPath := source.request, source.appPath
+		q, appPath, sourceRoot := source.request, source.appPath, source.root
 
-		appSourceType, err := repository.GetAppSourceType(ctx, q.ApplicationSource, appPath, repoRoot, q.AppName, q.EnabledSourceTypes, []string{}, []string{})
+		appSourceType, err := repository.GetAppSourceType(ctx, q.ApplicationSource, appPath, sourceRoot, q.AppName, q.EnabledSourceTypes, []string{}, []string{})
 		if err != nil {
 			return nil, fmt.Errorf("error getting app source type: %w", err)
 		}
@@ -372,7 +377,7 @@ func renderApplication(ctx context.Context, app *v1alpha1.Application, opts Temp
 		response, err := repository.GenerateManifests(
 			ctx,
 			appPath,               // app path within repo
-			repoRoot,              // repo root (current directory)
+			sourceRoot,            // the checkout, or the unpacked OCI artifact
 			"",                    // revision (empty for local files)
 			q,                     // manifest request
 			true,                  // isLocal=true - crucial for local operation!
@@ -731,15 +736,34 @@ type sourceRequest struct {
 	// registry — which is outside the repo entirely and so is not resolved against
 	// it.
 	appPath string
+	// root is what appPath lies within: the repo root, or the directory an OCI
+	// artifact was unpacked into. The repo-server keeps every file a source reads
+	// inside it.
+	root string
 	// refPaths tells the repo-server where each source referenced through $ref was
 	// checked out to. It is empty for an Application that declares no ref source.
 	refPaths utilio.TempPaths
 }
 
-func buildRequestsFromApplication(app *v1alpha1.Application, repoRoot string, caps *HelmCapabilities) ([]sourceRequest, error) {
+// buildRequestsFromApplication resolves every renderable source of app. The
+// returned cleanup removes whatever was unpacked for it, and is safe to call
+// whatever the error.
+func buildRequestsFromApplication(ctx context.Context, app *v1alpha1.Application, repoRoot string, caps *HelmCapabilities, ociPlainHTTP bool) (requests []sourceRequest, cleanup func(), err error) {
+	var cleanups []func()
+	cleanup = func() {
+		for _, c := range cleanups {
+			c()
+		}
+	}
+	defer func() {
+		if err != nil {
+			cleanup()
+		}
+	}()
+
 	sources := app.Spec.GetSources()
 	if len(sources) == 0 {
-		return nil, fmt.Errorf("no sources found in application spec")
+		return nil, cleanup, fmt.Errorf("no sources found in application spec")
 	}
 
 	// A source may take its value files out of a sibling source rather than from
@@ -747,15 +771,24 @@ func buildRequestsFromApplication(app *v1alpha1.Application, repoRoot string, ca
 	// $name stands for has to be worked out before any of them is rendered.
 	refSources, err := refTargets(sources)
 	if err != nil {
-		return nil, err
+		return nil, cleanup, err
 	}
 	refPaths := newRefPaths(refSources, repoRoot)
 
-	var requests []sourceRequest
+	// Every source is checked before any is fetched, so that a mistake in the
+	// manifest is reported as such rather than after — or instead of — a pull.
+	for i := range sources {
+		if isRefOnlySource(&sources[i], len(sources) > 1) {
+			continue
+		}
+		if err := validateRefs(&sources[i], refSources, len(sources) > 1); err != nil {
+			return nil, cleanup, fmt.Errorf("source[%d]: %w", i, err)
+		}
+	}
 
 	for i, source := range sources {
 		if source.RepoURL == "" {
-			return nil, fmt.Errorf("source[%d].repoURL is required", i)
+			return nil, cleanup, fmt.Errorf("source[%d].repoURL is required", i)
 		}
 
 		// A ref-only source carries nothing to render; it is here so that another
@@ -764,17 +797,29 @@ func buildRequestsFromApplication(app *v1alpha1.Application, repoRoot string, ca
 			continue
 		}
 
-		if err := validateRefs(&sources[i], refSources, len(sources) > 1); err != nil {
-			return nil, fmt.Errorf("source[%d]: %w", i, err)
-		}
-
 		// Handle remote Helm charts by downloading them to a temporary directory
 		modifiedSource := sources[i]
 		var appPath string
-		if source.IsHelm() {
+		sourceRoot := repoRoot
+		switch {
+		case isOCISource(&sources[i]):
+			// An OCI artifact stands in for the checkout: it is pulled, unpacked,
+			// and the source's path is resolved inside it rather than in RepoRoot.
+			artifact, err := pullOCIArtifact(ctx, source.RepoURL, source.TargetRevision, ociPlainHTTP)
+			if err != nil {
+				return nil, cleanup, fmt.Errorf("failed to pull OCI artifact for source[%d]: %w", i, err)
+			}
+			cleanups = append(cleanups, artifact.cleanup)
+
+			resolved, err := argopath.Path(artifact.root, source.Path)
+			if err != nil {
+				return nil, cleanup, fmt.Errorf("source[%d]: %w", i, err)
+			}
+			appPath, sourceRoot = resolved, artifact.root
+		case source.IsHelm():
 			chartDir, err := downloadHelmChart(source.RepoURL, source.Chart, source.TargetRevision)
 			if err != nil {
-				return nil, fmt.Errorf("failed to download Helm chart for source[%d]: %w", i, err)
+				return nil, cleanup, fmt.Errorf("failed to download Helm chart for source[%d]: %w", i, err)
 			}
 
 			// Modify the source to point to the local directory
@@ -782,7 +827,7 @@ func buildRequestsFromApplication(app *v1alpha1.Application, repoRoot string, ca
 			modifiedSource.Path = chartDir
 			modifiedSource.Chart = "" // Clear chart field since we're now using a local path
 			appPath = chartDir
-		} else {
+		default:
 			// argopath.Path is what the repo-server resolves a source's path with:
 			// it joins the path onto the checkout root and refuses one that is
 			// absolute, escapes the root, or is not a directory. Using the path from
@@ -791,7 +836,7 @@ func buildRequestsFromApplication(app *v1alpha1.Application, repoRoot string, ca
 			// the caller happened to already be standing in the repo.
 			resolved, err := argopath.Path(repoRoot, source.Path)
 			if err != nil {
-				return nil, fmt.Errorf("source[%d]: %w", i, err)
+				return nil, cleanup, fmt.Errorf("source[%d]: %w", i, err)
 			}
 			appPath = resolved
 		}
@@ -821,14 +866,14 @@ func buildRequestsFromApplication(app *v1alpha1.Application, repoRoot string, ca
 		// cluster here, so they come from the file instead.
 		caps.applyTo(req)
 
-		requests = append(requests, sourceRequest{request: req, appPath: appPath, refPaths: refPaths})
+		requests = append(requests, sourceRequest{request: req, appPath: appPath, root: sourceRoot, refPaths: refPaths})
 	}
 
 	if len(requests) == 0 {
-		return nil, fmt.Errorf("no renderable sources found in application spec: every source is a 'ref' source")
+		return nil, cleanup, fmt.Errorf("no renderable sources found in application spec: every source is a 'ref' source")
 	}
 
-	return requests, nil
+	return requests, cleanup, nil
 }
 
 // downloadHelmChart downloads a remote Helm chart to the XDG cache directory with reproducible naming
