@@ -233,7 +233,8 @@ repository, and an [OCI artifact](#oci-sources) — which are pulled.
 local-argocd-renderer --app examples/appset-list/appset.yaml
 
 # Render every Application and ApplicationSet in a tree
-local-argocd-renderer --dir examples/
+# (the OCI example needs its mocked artifacts; unmocked sources are unaffected)
+local-argocd-renderer --dir examples/ --oci-artifacts examples/appset-oci/oci-artifacts.yaml
 
 # Render an app living in another checkout
 local-argocd-renderer --app ../infra/apps/web.yaml --repo-root ../infra
@@ -245,6 +246,10 @@ local-argocd-renderer --app examples/appset-clusters/appset.yaml \
 # Feed the pullRequest generator with mocked open pull requests
 local-argocd-renderer --app examples/appset-pull-request/appset.yaml \
   --pull-requests examples/appset-pull-request/pull-requests.yaml
+
+# Resolve OCI sources to artifacts described in YAML instead of a registry
+local-argocd-renderer --app examples/appset-oci/appset.yaml \
+  --oci-artifacts examples/appset-oci/oci-artifacts.yaml
 
 # Tell the charts what the destination cluster supports
 local-argocd-renderer --app examples/helm-capabilities/app.yaml \
@@ -273,6 +278,7 @@ diff -u before.yaml after.yaml
 | `--pull-requests` | File or directory listing the open pull requests for the pullRequest generator |
 | `--include-applications` | Also emit the Application resources themselves |
 | `--include-tests` | Keep the test hooks Helm charts ship, which are dropped by default |
+| `--oci-artifacts` | File or directory listing [OCI artifacts](#mocking-artifacts) that OCI sources resolve to instead of being pulled |
 | `--oci-plain-http` | Pull [OCI sources](#oci-sources) over plain HTTP, for a local registry |
 | `--output-dir` | Write `<dir>/<application>/<kind>-<name>.yaml` instead of printing to stdout |
 | `--quiet` | Suppress progress output on stderr, including the Argo CD libraries'. Warnings and errors still come through |
@@ -523,6 +529,52 @@ A few things differ from a cluster:
 
 A source that names a `chart` keeps going through `helm pull`, which handles `oci://`
 chart registries as before.
+
+#### Mocking artifacts
+
+The way `--clusters` and `--pull-requests` stand in for a cluster and an SCM provider,
+`--oci-artifacts` stands in for the registry: it lists artifacts by repository and tag,
+with their contents written inline or taken from a directory, and an OCI source that
+names one of them is rendered from that instead of being pulled. That makes an
+ApplicationSet over OCI sources renderable offline, in CI without registry credentials,
+or before the artifact is published at all.
+
+```yaml
+# oci-artifacts.yaml
+- repoURL: oci://ghcr.io/myorg/guestbook-manifests
+  revision: 1.4.2
+  files:                      # inline: path inside the artifact -> contents
+    envs/production/configmap.yaml: |
+      apiVersion: v1
+      kind: ConfigMap
+      metadata:
+        name: guestbook
+      data:
+        version: 1.4.2
+- repoURL: oci://ghcr.io/myorg/guestbook-manifests
+  revision: 1.5.0
+  path: artifacts/1.5.0       # a directory, relative to this file
+```
+
+```bash
+local-argocd-renderer --app examples/appset-oci/appset.yaml \
+  --oci-artifacts examples/appset-oci/oci-artifacts.yaml
+```
+
+The file can also be a directory of such files, and each document is a list. An entry
+has `repoURL` and exactly one of `files` and `path`; unknown fields are an error.
+`targetRevision` is matched the way the registry would match it:
+
+- an entry whose `revision` is exactly the `targetRevision` wins;
+- a semver constraint (`~1.4`, `^1.0`) picks the highest mocked revision satisfying it;
+- an entry without `revision` stands for every other revision of that repository.
+
+A repository with entries but none matching is an error, listing the revisions that are
+mocked. A repository with no entries at all is pulled from its registry as usual, so a
+mock file can cover only the artifacts that are not published yet. Inline files are
+written to a temporary directory for the render and removed afterwards; everything
+after that — `path` inside the artifact, the Helm/Kustomize/directory options — is the
+same as for a pulled artifact.
 
 ## Library
 

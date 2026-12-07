@@ -442,3 +442,171 @@ func TestOCIRefSourceIsRejected(t *testing.T) {
 		t.Fatalf("Expected a $ref into an OCI artifact to be refused, got %v", err)
 	}
 }
+
+func writeMockFile(t *testing.T, content string) string {
+	t.Helper()
+	path := filepath.Join(t.TempDir(), "oci-artifacts.yaml")
+	if err := os.WriteFile(path, []byte(content), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	return path
+}
+
+func TestOCIArtifactsFileErrors(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		content  string
+		expected string
+	}{
+		{
+			name:     "not an oci repoURL",
+			content:  "- repoURL: https://example.com/app\n  files: {a.yaml: x}\n",
+			expected: "must start with oci://",
+		},
+		{
+			name:     "neither path nor files",
+			content:  "- repoURL: oci://example.com/app\n  revision: 1.0.0\n",
+			expected: "needs either path or files",
+		},
+		{
+			name:     "both path and files",
+			content:  "- repoURL: oci://example.com/app\n  path: dir\n  files: {a.yaml: x}\n",
+			expected: "sets both path and files",
+		},
+		{
+			name:     "file escaping the artifact",
+			content:  "- repoURL: oci://example.com/app\n  files: {../a.yaml: x}\n",
+			expected: "relative path inside the artifact",
+		},
+		{
+			name:     "misspelt field",
+			content:  "- repoURL: oci://example.com/app\n  revison: 1.0.0\n  files: {a.yaml: x}\n",
+			expected: "revison",
+		},
+		{
+			name:     "duplicate",
+			content:  "- repoURL: oci://example.com/app\n  revision: 1.0.0\n  files: {a.yaml: x}\n- repoURL: oci://example.com/app/\n  revision: 1.0.0\n  files: {a.yaml: y}\n",
+			expected: "more than once",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			_, err := loadOCIArtifacts(writeMockFile(t, tc.content))
+			if err == nil || !strings.Contains(err.Error(), tc.expected) {
+				t.Fatalf("Expected an error mentioning %q, got %v", tc.expected, err)
+			}
+		})
+	}
+}
+
+func TestFindOCIArtifact(t *testing.T) {
+	artifacts := []mockOCIArtifact{
+		{RepoURL: "oci://example.com/app", Revision: "1.0.0"},
+		{RepoURL: "oci://example.com/app", Revision: "1.1.0"},
+		{RepoURL: "oci://example.com/app", Revision: "latest"},
+		{RepoURL: "oci://example.com/any"},
+		{RepoURL: "oci://example.com/any", Revision: "2.0.0"},
+	}
+
+	for _, tc := range []struct {
+		name, repoURL, revision string
+		want                    string // revision of the entry found; "*" for the wildcard
+		found                   bool
+		err                     string
+	}{
+		{name: "exact tag", repoURL: "oci://example.com/app", revision: "1.0.0", want: "1.0.0", found: true},
+		{name: "non-semver tag", repoURL: "oci://example.com/app", revision: "latest", want: "latest", found: true},
+		{name: "trailing slash", repoURL: "oci://example.com/app/", revision: "1.0.0", want: "1.0.0", found: true},
+		{name: "constraint", repoURL: "oci://example.com/app", revision: "^1.0", want: "1.1.0", found: true},
+		{name: "exact beats wildcard", repoURL: "oci://example.com/any", revision: "2.0.0", want: "2.0.0", found: true},
+		{name: "wildcard", repoURL: "oci://example.com/any", revision: "9.9.9", want: "*", found: true},
+		{name: "unmocked revision", repoURL: "oci://example.com/app", revision: "3.0.0", found: true, err: "mocked: 1.0.0, 1.1.0, latest"},
+		{name: "unmocked repository", repoURL: "oci://example.com/other", revision: "1.0.0", found: false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			artifact, found, err := findOCIArtifact(artifacts, tc.repoURL, tc.revision)
+			if found != tc.found {
+				t.Fatalf("Expected found=%v, got %v", tc.found, found)
+			}
+			if tc.err != "" {
+				if err == nil || !strings.Contains(err.Error(), tc.err) {
+					t.Fatalf("Expected an error mentioning %q, got %v", tc.err, err)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("Unexpected error: %v", err)
+			}
+			if !found {
+				return
+			}
+			got := artifact.Revision
+			if got == "" {
+				got = "*"
+			}
+			if got != tc.want {
+				t.Errorf("Expected the %q entry, got %q", tc.want, got)
+			}
+		})
+	}
+}
+
+// Mocked repositories never reach the network; the others still do, so a mock
+// file can cover just the artifacts that are not published yet.
+func TestOCIArtifactsMockAndRegistry(t *testing.T) {
+	isolateOCI(t)
+	registry := newFakeRegistry(t, "manifests/real")
+	registry.push(t, "1.0.0", map[string]string{"configmap.yaml": configMap("real", "from-registry")})
+
+	mockFile := writeMockFile(t, `
+- repoURL: oci://registry.invalid/manifests/mocked
+  revision: 2.0.0
+  files:
+    deep/dir/configmap.yaml: |
+      apiVersion: v1
+      kind: ConfigMap
+      metadata:
+        name: mocked
+      data:
+        value: from-yaml
+`)
+
+	app := fmt.Sprintf(`
+apiVersion: argoproj.io/v1alpha1
+kind: Application
+metadata:
+  name: mixed
+spec:
+  project: default
+  sources:
+    - repoURL: oci://registry.invalid/manifests/mocked
+      targetRevision: 2.0.0
+      path: deep/dir
+    - repoURL: %s
+      targetRevision: 1.0.0
+      path: .
+  destination:
+    server: https://kubernetes.default.svc
+    namespace: mixed
+`, registry.repoURL())
+
+	tmp := t.TempDir()
+	t.Setenv("TMPDIR", tmp)
+
+	result, err := TemplateFromYAML(context.Background(), app, TemplateOptions{RepoRoot: ".", OCIPlainHTTP: true, OCIArtifactsFile: mockFile})
+	if err != nil {
+		t.Fatalf("Render failed: %v", err)
+	}
+
+	values := configMapValues(t, result)
+	if values["mocked"] != "from-yaml" || values["real"] != "from-registry" {
+		t.Errorf("Expected one ConfigMap from the mock and one from the registry, got %v", values)
+	}
+
+	leftovers, err := os.ReadDir(tmp)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(leftovers) != 0 {
+		t.Errorf("Expected the mocked artifact's directory to be removed, found %v", leftovers)
+	}
+}

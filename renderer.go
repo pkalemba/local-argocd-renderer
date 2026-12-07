@@ -77,6 +77,10 @@ type TemplateOptions struct {
 	// a local registry such as the one kind or `docker run registry:2` provides.
 	// It is the local counterpart of a repository's insecureOCIForceHttp.
 	OCIPlainHTTP bool
+	// OCIArtifactsFile points at a file or directory listing OCI artifacts —
+	// repository, tag and contents — that OCI sources resolve to instead of
+	// being pulled from their registry. A repository not listed is still pulled.
+	OCIArtifactsFile string
 }
 
 // TemplateResult contains the results of the templating process
@@ -322,7 +326,12 @@ func renderApplication(ctx context.Context, app *v1alpha1.Application, opts Temp
 		return nil, err
 	}
 
-	requests, cleanup, err := buildRequestsFromApplication(ctx, app, repoRoot, caps, opts.OCIPlainHTTP)
+	ociSrc, err := newOCISources(opts)
+	if err != nil {
+		return nil, err
+	}
+
+	requests, cleanup, err := buildRequestsFromApplication(ctx, app, repoRoot, caps, ociSrc)
 	if err != nil {
 		return nil, err
 	}
@@ -748,7 +757,7 @@ type sourceRequest struct {
 // buildRequestsFromApplication resolves every renderable source of app. The
 // returned cleanup removes whatever was unpacked for it, and is safe to call
 // whatever the error.
-func buildRequestsFromApplication(ctx context.Context, app *v1alpha1.Application, repoRoot string, caps *HelmCapabilities, ociPlainHTTP bool) (requests []sourceRequest, cleanup func(), err error) {
+func buildRequestsFromApplication(ctx context.Context, app *v1alpha1.Application, repoRoot string, caps *HelmCapabilities, ociSrc *ociSources) (requests []sourceRequest, cleanup func(), err error) {
 	var cleanups []func()
 	cleanup = func() {
 		for _, c := range cleanups {
@@ -803,11 +812,12 @@ func buildRequestsFromApplication(ctx context.Context, app *v1alpha1.Application
 		sourceRoot := repoRoot
 		switch {
 		case isOCISource(&sources[i]):
-			// An OCI artifact stands in for the checkout: it is pulled, unpacked,
-			// and the source's path is resolved inside it rather than in RepoRoot.
-			artifact, err := pullOCIArtifact(ctx, source.RepoURL, source.TargetRevision, ociPlainHTTP)
+			// An OCI artifact stands in for the checkout: it is pulled and
+			// unpacked (or laid out from --oci-artifacts), and the source's path is
+			// resolved inside it rather than in RepoRoot.
+			artifact, err := ociSrc.resolve(ctx, source.RepoURL, source.TargetRevision)
 			if err != nil {
-				return nil, cleanup, fmt.Errorf("failed to pull OCI artifact for source[%d]: %w", i, err)
+				return nil, cleanup, fmt.Errorf("failed to resolve OCI artifact for source[%d]: %w", i, err)
 			}
 			cleanups = append(cleanups, artifact.cleanup)
 

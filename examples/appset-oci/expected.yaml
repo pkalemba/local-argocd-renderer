@@ -1,0 +1,23 @@
+# Generated 2 manifests
+---
+apiVersion: v1
+data:
+  replicas: "3"
+  version: 1.4.2
+kind: ConfigMap
+metadata:
+  labels:
+    app.kubernetes.io/instance: guestbook-production
+  name: guestbook
+  namespace: guestbook-production
+---
+apiVersion: v1
+data:
+  environment: staging
+  version: 1.5.0
+kind: ConfigMap
+metadata:
+  labels:
+    app.kubernetes.io/instance: guestbook-staging
+  name: guestbook
+  namespace: guestbook-staging
