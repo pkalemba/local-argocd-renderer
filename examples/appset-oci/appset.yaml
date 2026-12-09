@@ -1,0 +1,25 @@
+apiVersion: argoproj.io/v1alpha1
+kind: ApplicationSet
+metadata:
+  name: guestbook-oci
+spec:
+  goTemplate: true
+  generators:
+    - list:
+        elements:
+          - env: staging
+            version: 1.5.0
+          - env: production
+            version: "~1.4"   # resolves to the highest mocked 1.4.x
+  template:
+    metadata:
+      name: guestbook-{{ .env }}
+    spec:
+      project: default
+      source:
+        repoURL: oci://ghcr.io/myorg/guestbook-manifests
+        targetRevision: '{{ .version }}'
+        path: envs/{{ .env }}
+      destination:
+        server: https://kubernetes.default.svc
+        namespace: guestbook-{{ .env }}

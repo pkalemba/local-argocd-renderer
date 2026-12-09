@@ -1,0 +1,29 @@
+# The artifacts the OCI sources in appset.yaml resolve to, in place of a registry.
+
+# Contents written inline: each key is a file's path inside the artifact.
+- repoURL: oci://ghcr.io/myorg/guestbook-manifests
+  revision: 1.4.0
+  files:
+    envs/production/configmap.yaml: |
+      apiVersion: v1
+      kind: ConfigMap
+      metadata:
+        name: guestbook
+      data:
+        version: 1.4.0
+- repoURL: oci://ghcr.io/myorg/guestbook-manifests
+  revision: 1.4.2
+  files:
+    envs/production/configmap.yaml: |
+      apiVersion: v1
+      kind: ConfigMap
+      metadata:
+        name: guestbook
+      data:
+        version: 1.4.2
+        replicas: "3"
+
+# Contents taken from a directory, relative to this file.
+- repoURL: oci://ghcr.io/myorg/guestbook-manifests
+  revision: 1.5.0
+  path: artifacts/1.5.0

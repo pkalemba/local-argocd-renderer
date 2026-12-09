@@ -22,6 +22,7 @@ The official Argo CD CLI requires a server connection (`argocd app manifests` fa
   - Kustomize applications with overlays and patches
   - Plain YAML/JSON manifest directories
 - **🧬 ApplicationSets**: Expand an ApplicationSet with the upstream generators and render every Application it produces, with cluster secrets and open pull requests mocked from local YAML
+- **📦 OCI sources**: Pull manifests, Kustomize overlays or charts packaged as an OCI artifact (`repoURL: oci://…` with a `path`), in Applications and in the ones an ApplicationSet generates
 - **🔗 Multi-source `$ref`**: Render a chart against value files that live in another of the Application's sources
 - **🧭 Cluster capabilities**: Feed `helm template` the destination cluster's Kubernetes version and API versions from a YAML file, so the `.Capabilities` checks in a chart decide the way they would against that cluster
 - **🔧 CLI Tool**: Simple command-line interface matching Argo CD patterns
@@ -41,8 +42,9 @@ repo-server does, so what has to be installed depends on the sources being rende
 | Kustomize overlay | `kustomize` on `PATH` |
 
 A chart pulled from a Helm repository rather than read out of the checkout also needs
-network access, since that is a `helm pull`. Nothing else reaches the network: there is
-no Argo CD server or cluster to talk to.
+network access, since that is a `helm pull`, and so does an [OCI source](#oci-sources),
+which is pulled from its registry. Nothing else reaches the network: there is no Argo CD
+server or cluster to talk to.
 
 A missing tool is not detected up front — it surfaces when a source of that kind is
 first rendered:
@@ -220,7 +222,9 @@ silences it.
 `spec.source.repoURL` and `spec.source.revision` are ignored — `spec.source.path` is
 resolved against the local checkout (`--repo-root`, defaulting to the working directory),
 so what gets rendered is the state of the files on disk, including uncommitted changes.
-That is the whole point of the tool: no server, no cluster, no fetch.
+That is the whole point of the tool: no server, no cluster, no fetch. The exceptions are
+sources that are not in a Git repository to begin with — a Helm chart from a chart
+repository, and an [OCI artifact](#oci-sources) — which are pulled.
 
 ### CLI
 
@@ -229,7 +233,8 @@ That is the whole point of the tool: no server, no cluster, no fetch.
 local-argocd-renderer --app examples/appset-list/appset.yaml
 
 # Render every Application and ApplicationSet in a tree
-local-argocd-renderer --dir examples/
+# (the OCI example needs its mocked artifacts; unmocked sources are unaffected)
+local-argocd-renderer --dir examples/ --oci-artifacts examples/appset-oci/oci-artifacts.yaml
 
 # Render an app living in another checkout
 local-argocd-renderer --app ../infra/apps/web.yaml --repo-root ../infra
@@ -241,6 +246,10 @@ local-argocd-renderer --app examples/appset-clusters/appset.yaml \
 # Feed the pullRequest generator with mocked open pull requests
 local-argocd-renderer --app examples/appset-pull-request/appset.yaml \
   --pull-requests examples/appset-pull-request/pull-requests.yaml
+
+# Resolve OCI sources to artifacts described in YAML instead of a registry
+local-argocd-renderer --app examples/appset-oci/appset.yaml \
+  --oci-artifacts examples/appset-oci/oci-artifacts.yaml
 
 # Tell the charts what the destination cluster supports
 local-argocd-renderer --app examples/helm-capabilities/app.yaml \
@@ -269,6 +278,8 @@ diff -u before.yaml after.yaml
 | `--pull-requests` | File or directory listing the open pull requests for the pullRequest generator |
 | `--include-applications` | Also emit the Application resources themselves |
 | `--include-tests` | Keep the test hooks Helm charts ship, which are dropped by default |
+| `--oci-artifacts` | File or directory listing [OCI artifacts](#mocking-artifacts) that OCI sources resolve to instead of being pulled |
+| `--oci-plain-http` | Pull [OCI sources](#oci-sources) over plain HTTP, for a local registry |
 | `--output-dir` | Write `<dir>/<application>/<kind>-<name>.yaml` instead of printing to stdout |
 | `--quiet` | Suppress progress output on stderr, including the Argo CD libraries'. Warnings and errors still come through |
 | `--version` | Print the version and exit |
@@ -445,6 +456,125 @@ Argo CD clones each referenced repository; this renders from the one checkout it
 so a ref source resolves to `--repo-root` whichever `repoURL` it names. Pointing a
 source at values that live in a genuinely different repository needs that repository
 checked out and rendered on its own.
+
+### OCI sources
+
+Argo CD 3.1 added OCI artifacts as a source type: the manifests live in an image in a
+registry rather than in a Git repository, and the source names the image, the tag and a
+path inside it:
+
+```yaml
+apiVersion: argoproj.io/v1alpha1
+kind: Application
+metadata:
+  name: guestbook
+spec:
+  project: default
+  source:
+    repoURL: oci://ghcr.io/myorg/guestbook-manifests
+    targetRevision: 1.4.2      # a tag, a digest (sha256:…) or a semver constraint (^1.4)
+    path: overlays/production
+  destination:
+    server: https://kubernetes.default.svc
+    namespace: guestbook
+```
+
+Such a source is pulled and unpacked with Argo CD's own OCI client, and the path is then
+resolved inside the artifact rather than in `--repo-root`. What is found there is
+rendered like anything else — plain manifests, a Kustomize overlay or a Helm chart — and
+the usual source options (`helm`, `kustomize`, `directory`) apply. The repo-server's
+rules come along with the client: only the default layer media types are accepted, an
+artifact must have a single content layer and unpack to no more than 1 GiB, and a symlink
+pointing out of the artifact is refused.
+
+Because generated Applications go through the same path, an ApplicationSet can roll a
+different version of the artifact out to each target:
+
+```yaml
+spec:
+  goTemplate: true
+  generators:
+    - list:
+        elements:
+          - env: staging
+            version: 1.5.0-rc.1
+          - env: production
+            version: 1.4.2
+  template:
+    metadata:
+      name: guestbook-{{ .env }}
+    spec:
+      project: default
+      source:
+        repoURL: oci://ghcr.io/myorg/guestbook-manifests
+        targetRevision: '{{ .version }}'
+        path: overlays/{{ .env }}
+      destination:
+        server: https://kubernetes.default.svc
+        namespace: '{{ .env }}'
+```
+
+A few things differ from a cluster:
+
+- **Credentials** come from what `docker login`, `oras login` (both
+  `~/.docker/config.json`, or `$DOCKER_CONFIG`) and `helm registry login` left behind,
+  in that order, instead of from an Argo CD repository secret. A registry none of them
+  knows is accessed anonymously.
+- **Plain HTTP** is off unless `--oci-plain-http` (`TemplateOptions.OCIPlainHTTP`) is
+  given — the counterpart of a repository's `insecureOCIForceHttp`, for a registry like
+  `docker run -p 5000:5000 registry:2`.
+- **Caching**: the tag is looked up on every render, since tags move; the artifact itself
+  is kept under `$XDG_CACHE_HOME/local-argocd-renderer` by digest, so it is downloaded
+  once. What is unpacked for a render is removed afterwards.
+
+A source that names a `chart` keeps going through `helm pull`, which handles `oci://`
+chart registries as before.
+
+#### Mocking artifacts
+
+The way `--clusters` and `--pull-requests` stand in for a cluster and an SCM provider,
+`--oci-artifacts` stands in for the registry: it lists artifacts by repository and tag,
+with their contents written inline or taken from a directory, and an OCI source that
+names one of them is rendered from that instead of being pulled. That makes an
+ApplicationSet over OCI sources renderable offline, in CI without registry credentials,
+or before the artifact is published at all.
+
+```yaml
+# oci-artifacts.yaml
+- repoURL: oci://ghcr.io/myorg/guestbook-manifests
+  revision: 1.4.2
+  files:                      # inline: path inside the artifact -> contents
+    envs/production/configmap.yaml: |
+      apiVersion: v1
+      kind: ConfigMap
+      metadata:
+        name: guestbook
+      data:
+        version: 1.4.2
+- repoURL: oci://ghcr.io/myorg/guestbook-manifests
+  revision: 1.5.0
+  path: artifacts/1.5.0       # a directory, relative to this file
+```
+
+```bash
+local-argocd-renderer --app examples/appset-oci/appset.yaml \
+  --oci-artifacts examples/appset-oci/oci-artifacts.yaml
+```
+
+The file can also be a directory of such files, and each document is a list. An entry
+has `repoURL` and exactly one of `files` and `path`; unknown fields are an error.
+`targetRevision` is matched the way the registry would match it:
+
+- an entry whose `revision` is exactly the `targetRevision` wins;
+- a semver constraint (`~1.4`, `^1.0`) picks the highest mocked revision satisfying it;
+- an entry without `revision` stands for every other revision of that repository.
+
+A repository with entries but none matching is an error, listing the revisions that are
+mocked. A repository with no entries at all is pulled from its registry as usual, so a
+mock file can cover only the artifacts that are not published yet. Inline files are
+written to a temporary directory for the render and removed afterwards; everything
+after that — `path` inside the artifact, the Helm/Kustomize/directory options — is the
+same as for a pulled artifact.
 
 ## Library
 
@@ -633,7 +763,7 @@ The `examples/` directory contains sample applications and ApplicationSets.
 
 ## Limitations
 
-- **Local repositories only**: Remote Git repositories must be cloned first, including the ones a multi-source `$ref` names
+- **Local repositories only**: Remote Git repositories must be cloned first, including the ones a multi-source `$ref` names. OCI sources are the exception, and are pulled; a `$ref` cannot point into one
 - **No server-side plugins**: Custom Argo CD plugins are not currently supported
 - **Remote ApplicationSet generators**: `scmProvider`, `clusterDecisionResource` and `plugin` query a remote service and are not supported
 - **Simplified validation**: Some advanced Argo CD validation rules are not applied

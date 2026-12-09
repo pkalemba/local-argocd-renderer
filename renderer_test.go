@@ -84,6 +84,7 @@ type goldenTestCase struct {
 	clustersPath     string
 	pullRequestsPath string
 	capabilitiesPath string
+	ociArtifactsPath string
 }
 
 func TestGoldenExamples(t *testing.T) {
@@ -147,6 +148,12 @@ func TestGoldenExamples(t *testing.T) {
 			expectedPath:     "examples/helm-capabilities/expected.yaml",
 			capabilitiesPath: "examples/helm-capabilities/capabilities.yaml",
 		},
+		{
+			name:             "appset-oci",
+			appPath:          "examples/appset-oci/appset.yaml",
+			expectedPath:     "examples/appset-oci/expected.yaml",
+			ociArtifactsPath: "examples/appset-oci/oci-artifacts.yaml",
+		},
 	}
 
 	for _, tc := range testCases {
@@ -159,6 +166,7 @@ func TestGoldenExamples(t *testing.T) {
 				ClustersFile:         tc.clustersPath,
 				PullRequestsFile:     tc.pullRequestsPath,
 				HelmCapabilitiesFile: tc.capabilitiesPath,
+				OCIArtifactsFile:     tc.ociArtifactsPath,
 			}
 
 			result, err := Template(ctx, opts)
