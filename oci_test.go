@@ -29,6 +29,7 @@ type fakeRegistry struct {
 	tags      map[string]string // tag -> digest
 	blobs     map[string][]byte
 	pulls     atomic.Int32
+	lookups   atomic.Int32
 	server    *httptest.Server
 }
 
@@ -55,6 +56,9 @@ func newFakeRegistry(t *testing.T, repo string) *fakeRegistry {
 			_ = json.NewEncoder(w).Encode(map[string]any{"name": repo, "tags": tags})
 		case strings.HasPrefix(req.URL.Path, prefix+"manifests/"):
 			ref := strings.TrimPrefix(req.URL.Path, prefix+"manifests/")
+			if !strings.HasPrefix(ref, "sha256:") {
+				r.lookups.Add(1) // a tag being resolved
+			}
 			if digest, ok := r.tags[ref]; ok {
 				ref = digest
 			}

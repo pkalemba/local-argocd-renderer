@@ -1,0 +1,40 @@
+apiVersion: argoproj.io/v1alpha1
+kind: ApplicationSet
+metadata:
+  name: backend-dev
+spec:
+  goTemplate: true
+  goTemplateOptions: ["missingkey=error"]
+  generators:
+    - matrix:
+        generators:
+          - clusters:
+              selector:
+                matchLabels:
+                  argocd.argoproj.io/secret-type: cluster
+                  cluster.example.com/family: dev
+          # The image versions to deploy come out of an OCI artifact the build
+          # publishes; versions.yaml becomes parameters as a Git file would.
+          - oci:
+              repoURL: oci://registry.example.com/builds/backend
+              revision: develop
+              files:
+                - path: versions.yaml
+  template:
+    metadata:
+      name: '{{ .name }}-backend'
+    spec:
+      project: development
+      source:
+        repoURL: https://github.com/myorg/gitops
+        path: examples/appset-oci-generator/input
+        helm:
+          releaseName: backend
+          values: |
+            region: {{ index .metadata.labels "cluster.example.com/region" }}
+            image:
+              repository: '{{ (index .spec.images "backend").image.registry }}'
+              tag: '{{ (index .spec.images "backend").image.tag }}'
+      destination:
+        name: '{{ .name }}'
+        namespace: backend-dev

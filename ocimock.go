@@ -29,7 +29,9 @@ type mockOCIArtifact struct {
 	// the entry is written in.
 	Path string `json:"path,omitempty"`
 	// Files holds the artifact's contents inline, keyed by their path inside it.
-	Files map[string]string `json:"files,omitempty"`
+	// A value is either the file's text, or — handier for the YAML files an oci
+	// generator reads — a YAML object, which is written out as YAML.
+	Files map[string]any `json:"files,omitempty"`
 
 	// dir is Path resolved against the file the entry came from.
 	dir string
@@ -215,13 +217,19 @@ func (m *mockOCIArtifact) materialize() (*ociArtifact, error) {
 	}
 	cleanup := func() { os.RemoveAll(root) }
 
-	for name, content := range m.Files {
+	for name, value := range m.Files {
+		content, err := mockFileContent(value)
+		if err != nil {
+			cleanup()
+			return nil, fmt.Errorf("OCI artifact %s: file %q: %w", describeMock(*m), name, err)
+		}
+
 		target := filepath.Join(root, filepath.FromSlash(name))
 		if err := os.MkdirAll(filepath.Dir(target), 0o755); err != nil {
 			cleanup()
 			return nil, fmt.Errorf("error writing OCI artifact %s: %w", describeMock(*m), err)
 		}
-		if err := os.WriteFile(target, []byte(content), 0o644); err != nil {
+		if err := os.WriteFile(target, content, 0o644); err != nil {
 			cleanup()
 			return nil, fmt.Errorf("error writing OCI artifact %s: %w", describeMock(*m), err)
 		}
@@ -263,4 +271,13 @@ func (s *ociSources) resolve(ctx context.Context, repoURL, revision string) (*oc
 	}
 
 	return pullOCIArtifact(ctx, repoURL, revision, s.plainHTTP)
+}
+
+// mockFileContent is what an inline file of a mocked artifact holds: a string
+// as it is, anything else serialized as YAML.
+func mockFileContent(value any) ([]byte, error) {
+	if text, ok := value.(string); ok {
+		return []byte(text), nil
+	}
+	return yaml.Marshal(value)
 }

@@ -22,7 +22,7 @@ The official Argo CD CLI requires a server connection (`argocd app manifests` fa
   - Kustomize applications with overlays and patches
   - Plain YAML/JSON manifest directories
 - **🧬 ApplicationSets**: Expand an ApplicationSet with the upstream generators and render every Application it produces, with cluster secrets and open pull requests mocked from local YAML
-- **📦 OCI sources**: Pull manifests, Kustomize overlays or charts packaged as an OCI artifact (`repoURL: oci://…` with a `path`), in Applications and in the ones an ApplicationSet generates
+- **📦 OCI**: Render sources packaged as an OCI artifact (`repoURL: oci://…` with a `path`), and generate Applications from the files in one with the `oci` ApplicationSet generator — pulled, or mocked from YAML
 - **🔗 Multi-source `$ref`**: Render a chart against value files that live in another of the Application's sources
 - **🧭 Cluster capabilities**: Feed `helm template` the destination cluster's Kubernetes version and API versions from a YAML file, so the `.Capabilities` checks in a chart decide the way they would against that cluster
 - **🔧 CLI Tool**: Simple command-line interface matching Argo CD patterns
@@ -107,7 +107,7 @@ root of the checkout. Tags are `:vX.Y.Z` and `:latest`. The image runs as `nobod
 go build ./cmd/local-argocd-renderer     # or: make build
 ```
 
-Go 1.26.3 or newer, per `go.mod`. `go install github.com/pkalemba/local-argocd-renderer/cmd/local-argocd-renderer@latest`
+Go 1.27 or newer, per `go.mod`. `go install github.com/pkalemba/local-argocd-renderer/cmd/local-argocd-renderer@latest`
 does **not** work: `go.mod` carries the `replace` directives Argo CD needs but does not
 export, and those are ignored when a module is installed by version rather than built from
 a checkout. Clone and build, or take a release binary.
@@ -278,7 +278,7 @@ diff -u before.yaml after.yaml
 | `--pull-requests` | File or directory listing the open pull requests for the pullRequest generator |
 | `--include-applications` | Also emit the Application resources themselves |
 | `--include-tests` | Keep the test hooks Helm charts ship, which are dropped by default |
-| `--oci-artifacts` | File or directory listing [OCI artifacts](#mocking-artifacts) that OCI sources resolve to instead of being pulled |
+| `--oci-artifacts` | File or directory listing [OCI artifacts](#mocking-artifacts) that OCI sources and `oci` generators read instead of pulling them |
 | `--oci-plain-http` | Pull [OCI sources](#oci-sources) over plain HTTP, for a local registry |
 | `--output-dir` | Write `<dir>/<application>/<kind>-<name>.yaml` instead of printing to stdout |
 | `--quiet` | Suppress progress output on stderr, including the Argo CD libraries'. Warnings and errors still come through |
@@ -544,7 +544,7 @@ or before the artifact is published at all.
 - repoURL: oci://ghcr.io/myorg/guestbook-manifests
   revision: 1.4.2
   files:                      # inline: path inside the artifact -> contents
-    envs/production/configmap.yaml: |
+    envs/production/configmap.yaml: |   # text, or a YAML object written out as YAML
       apiVersion: v1
       kind: ConfigMap
       metadata:
@@ -615,8 +615,8 @@ ApplicationSet into Applications without rendering them, use
 `renderer.GenerateApplications`.
 
 > **Note**: this module is meant to be built and run, not imported. Its `go.mod`
-> carries the `replace` directives Argo CD needs but does not export (gitops-engine
-> and the `k8s.io` staging modules), and `replace` does not apply to importers, so
+> carries the `replace` directives Argo CD needs but does not export (the `k8s.io`
+> staging modules among them), and `replace` does not apply to importers, so
 > `go get`ting this package will not resolve.
 
 ## ApplicationSets
@@ -640,11 +640,75 @@ replaced with local equivalents:
 | `git` (`directories` and `files`) | ✅ reads the local checkout |
 | `clusters` | ✅ reads the cluster secrets given via `--clusters` |
 | `pullRequest` | ✅ reads the pull requests listed in `--pull-requests` |
+| `oci` (`files` and `directories`) | ✅ reads the artifact, mocked with `--oci-artifacts` or pulled — see [below](#oci-generator) |
 | `matrix`, `merge` | ✅ with supported child generators |
 | `scmProvider`, `clusterDecisionResource`, `plugin` | ❌ queries a remote service |
 
 Unsupported generators fail with an explicit error rather than being silently
 skipped.
+
+### OCI generator
+
+The `oci` generator (Argo CD 3.6+) reads files or directories out of an OCI artifact,
+the way the Git generator reads them out of a repository — a build that publishes the image
+versions it produced as an artifact, say, and an ApplicationSet that deploys them:
+
+```yaml
+generators:
+  - matrix:
+      generators:
+        - clusters:
+            selector:
+              matchLabels:
+                cluster.example.com/family: dev
+        - oci:
+            repoURL: oci://registry.example.com/builds/backend
+            revision: develop
+            files:
+              - path: versions.yaml
+template:
+  spec:
+    source:
+      helm:
+        values: |
+          image:
+            tag: '{{ (index .spec.images "backend").image.tag }}'
+```
+
+It is the upstream generator, so its fields — `repoURL`, `revision`, `files` or
+`directories` (with `exclude`), `values`, `pathParamPrefix` — and its parameters — a
+file's YAML or JSON contents plus `.path.path`, `.path.basename`, `.path.filename` and
+so on — are exactly Argo CD's, and inside a `matrix` its fields can be templated from
+the sibling generator's parameters (`revision: '{{ .version }}'`). Only the
+repo-server it would ask for the files is replaced: file patterns are matched against
+the unpacked artifact with the same doublestar globbing (`.` meaning every file).
+
+The artifact comes from `--oci-artifacts` when the repository is listed there, and
+from the registry otherwise, as for an [OCI source](#oci-sources). In a mock file, an
+inline file can be written as a YAML object rather than as text, which is the natural
+way to spell a `versions.yaml`:
+
+```yaml
+- repoURL: oci://registry.example.com/builds/backend
+  revision: develop
+  files:
+    versions.yaml:
+      spec:
+        images:
+          backend:
+            image:
+              registry: registry.example.com/backend/develop
+              tag: 1a2b3c4d5e6f7a8b9c0d1e2f3a4b5c6d7e8f9a0b
+```
+
+```bash
+local-argocd-renderer --app examples/appset-oci-generator/appset.yaml \
+  --clusters examples/appset-oci-generator/clusters.yaml \
+  --oci-artifacts examples/appset-oci-generator/oci-artifacts.yaml
+```
+
+Each artifact is resolved once per ApplicationSet, however many clusters a matrix
+pairs it with.
 
 ### Clusters
 

@@ -1,0 +1,43 @@
+# Generated 2 manifests
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  labels:
+    app.kubernetes.io/instance: dev-eu-backend
+    region: eu-west
+  name: backend
+  namespace: backend-dev
+spec:
+  selector:
+    matchLabels:
+      app: backend
+  template:
+    metadata:
+      labels:
+        app: backend
+    spec:
+      containers:
+      - image: registry.example.com/backend/develop:1a2b3c4d5e6f7a8b9c0d1e2f3a4b5c6d7e8f9a0b
+        name: backend
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  labels:
+    app.kubernetes.io/instance: dev-us-backend
+    region: us-east
+  name: backend
+  namespace: backend-dev
+spec:
+  selector:
+    matchLabels:
+      app: backend
+  template:
+    metadata:
+      labels:
+        app: backend
+    spec:
+      containers:
+      - image: registry.example.com/backend/develop:1a2b3c4d5e6f7a8b9c0d1e2f3a4b5c6d7e8f9a0b
+        name: backend
