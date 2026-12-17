@@ -42,6 +42,15 @@ func GenerateApplications(appSet *v1alpha1.ApplicationSet, opts TemplateOptions)
 	var clustersUsed atomic.Bool
 	var pullRequestsUsed atomic.Bool
 
+	// The artifacts the oci generator reads: mocked, or pulled. Each is
+	// resolved once, however many parameter sets of a matrix ask for it.
+	ociSrc, err := newOCISources(opts)
+	if err != nil {
+		return nil, nil, err
+	}
+	checkouts := newOCICheckouts(ociSrc)
+	defer checkouts.close()
+
 	apps, _, err := template.GenerateApplications(
 		log.NewEntry(log.StandardLogger()),
 		*appSet,
@@ -52,6 +61,7 @@ func GenerateApplications(appSet *v1alpha1.ApplicationSet, opts TemplateOptions)
 			clustersUsed:        &clustersUsed,
 			pullRequestsFile:    opts.PullRequestsFile,
 			pullRequestsUsed:    &pullRequestsUsed,
+			ociCheckouts:        checkouts,
 		}),
 		&utils.Render{},
 		k8sClient,
@@ -87,18 +97,22 @@ type localGeneratorOptions struct {
 	clustersUsed        *atomic.Bool
 	pullRequestsFile    string
 	pullRequestsUsed    *atomic.Bool
+	ociCheckouts        *ociCheckouts
 }
 
 // localGenerators mirrors generators.GetGenerators for an offline render: the List,
-// Git and Clusters generators are the upstream ones fed from local inputs, the
+// Git, Oci and Clusters generators are the upstream ones fed from local inputs —
+// the Oci one with artifacts mocked through OCIArtifactsFile or pulled — the
 // PullRequest generator reads its pull requests from a local file, and everything
 // else that has to reach out over the network reports an error instead.
 func localGenerators(opts localGeneratorOptions) map[string]generators.Generator {
 	clusterGen := generators.NewClusterGenerator(opts.k8sClient, opts.controllerNamespace)
+	repos := &localRepos{root: opts.repoRoot, oci: opts.ociCheckouts}
 
 	terminalGenerators := map[string]generators.Generator{
 		"List":                    generators.NewListGenerator(),
-		"Git":                     generators.NewGitGenerator(newLocalRepos(opts.repoRoot), opts.controllerNamespace),
+		"Git":                     generators.NewGitGenerator(repos, opts.controllerNamespace),
+		"Oci":                     generators.NewOciGenerator(repos),
 		"Clusters":                &observedGenerator{Generator: clusterGen, used: opts.clustersUsed},
 		"SCMProvider":             unsupportedGeneratorNamed("scmProvider"),
 		"ClusterDecisionResource": unsupportedGeneratorNamed("clusterDecisionResource"),

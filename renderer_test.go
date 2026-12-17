@@ -154,6 +154,13 @@ func TestGoldenExamples(t *testing.T) {
 			expectedPath:     "examples/appset-oci/expected.yaml",
 			ociArtifactsPath: "examples/appset-oci/oci-artifacts.yaml",
 		},
+		{
+			name:             "appset-oci-generator",
+			appPath:          "examples/appset-oci-generator/appset.yaml",
+			expectedPath:     "examples/appset-oci-generator/expected.yaml",
+			clustersPath:     "examples/appset-oci-generator/clusters.yaml",
+			ociArtifactsPath: "examples/appset-oci-generator/oci-artifacts.yaml",
+		},
 	}
 
 	for _, tc := range testCases {

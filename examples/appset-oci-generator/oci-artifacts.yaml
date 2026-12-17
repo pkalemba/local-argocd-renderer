@@ -1,0 +1,16 @@
+# What oci://registry.example.com/builds/backend:develop holds, in place of
+# the registry. A file can be written as a YAML object, as here, or as text.
+- repoURL: oci://registry.example.com/builds/backend
+  revision: develop
+  files:
+    versions.yaml:
+      spec:
+        images:
+          backend:
+            image:
+              registry: registry.example.com/backend/develop
+              tag: 1a2b3c4d5e6f7a8b9c0d1e2f3a4b5c6d7e8f9a0b
+          worker:
+            image:
+              registry: registry.example.com/worker/develop
+              tag: 1a2b3c4d5e6f7a8b9c0d1e2f3a4b5c6d7e8f9a0b
