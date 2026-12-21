@@ -4,7 +4,7 @@ go 1.27.0
 
 require (
 	github.com/argoproj/argo-cd/v3 v3.6.7
-	github.com/bmatcuk/doublestar/v4 v4.10.0
+	github.com/bmatcuk/doublestar/v4 v4.10.7
 	github.com/creativeprojects/go-selfupdate v1.6.0
 	github.com/gosimple/slug v1.15.0
 	github.com/sergi/go-diff v1.4.5
